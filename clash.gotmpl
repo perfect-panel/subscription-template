@@ -13,49 +13,91 @@
   {{- $ExpiredAt = $expStr -}}
 {{- end -}}
 
-{{- $sortFields := list "Sort" "Port" "Name" -}}
-{{- $sortConfig := dict "Sort" "asc" "Port" "asc" "Name" "asc" -}}
+{{- /* Mihomo v1.19.34. Render only combinations supported by the upstream client. */ -}}
 {{- $byKey := dict -}}
-{{- range $p := .Proxies -}}
-  {{- $keyParts := list -}}
-  {{- range $field := $sortFields -}}
-    {{- $order := index $sortConfig $field -}}
-    {{- $val := default "" (printf "%v" (index $p $field)) -}}
-    {{- if or (eq $field "Sort") (eq $field "Port") -}}
-      {{- $val = printf "%08d" (int (default 0 (index $p $field))) -}}
-    {{- end -}}
-    {{- if eq $order "desc" -}}
-      {{- $val = printf "~%s" $val -}}
-    {{- end -}}
-    {{- $keyParts = append $keyParts $val -}}
-  {{- end -}}
-  {{- $_ := set $byKey (join "|" $keyParts) $p -}}
-{{- end -}}
-{{- $sorted := list -}}
-{{- range $k := sortAlpha (keys $byKey) -}}
-  {{- $sorted = append $sorted (index $byKey $k) -}}
+{{- $originalNames := dict -}}
+{{- range $index, $p := .Proxies -}}
+  {{- /* The index breaks ties when several listeners have the same sort, port and name. */ -}}
+  {{- $key := printf "%08d|%08d|%s\x00%08d" (int $p.Sort) (int $p.Port) $p.Name $index -}}
+  {{- $_ := set $byKey $key $p -}}
+  {{- $_ := set $originalNames (default (printf "%s:%d" $p.Server $p.Port) $p.Name) true -}}
 {{- end -}}
 
-{{- $supportSet := dict "shadowsocks" true "vmess" true "vless" true "trojan" true "hysteria2" true "hysteria" true "tuic" true "anytls" true -}}
+{{- $usedNames := dict -}}
+{{- range list "DIRECT" "REJECT" "REJECT-DROP" "PASS" "PASS-RULE" "COMPATIBLE" "GLOBAL" "🚀 Proxy" "🌏 Auto" "🎯 Direct" "🍎 Apple" "🔍 Google" "🪟 Microsoft" "📺 GlobalMedia" "📟 Telegram" "🤖 AI" "🪙 Crypto" "🎮 Game" "🇨🇳 China" "🐠 Final" -}}
+  {{- $_ := set $usedNames . true -}}
+{{- end -}}
+{{- $nextSuffix := dict -}}
 {{- $supportedProxies := list -}}
-{{- range $proxy := $sorted -}}
-  {{- if hasKey $supportSet $proxy.Type -}}
-    {{- $supportedProxies = append $supportedProxies $proxy -}}
-  {{- else if and (eq $proxy.Type "snell") (or (eq (int (default 0 $proxy.Version)) 5) (eq (int (default 0 $proxy.Version)) 6)) -}}
-    {{- $supportedProxies = append $supportedProxies $proxy -}}
+{{- $names := list -}}
+{{- range $key := sortAlpha (keys $byKey) -}}
+  {{- $p := index $byKey $key -}}
+  {{- $type := $p.Type -}}
+  {{- if has $type (list "vmess" "vless" "trojan") -}}
+    {{- if and (eq $type "trojan") (not (has $p.Security (list "tls" "reality"))) }}{{ continue }}{{ end -}}
+    {{- if and (eq $p.Security "reality") (empty $p.RealityPublicKey) }}{{ continue }}{{ end -}}
+    {{- $transport := default "tcp" $p.Transport -}}
+    {{- $common := has $transport (list "tcp" "raw" "ws" "websocket" "httpupgrade" "grpc") -}}
+    {{- $http := and (ne $type "trojan") (has $transport (list "http" "h2")) -}}
+    {{- $xhttp := and (eq $type "vless") (has $transport (list "xhttp" "splithttp")) -}}
+    {{- if not (or $common $http $xhttp) -}}
+      {{- continue -}}
+    {{- end -}}
+    {{- if and $xhttp $p.XhttpExtra -}}
+      {{- $extra := fromJson $p.XhttpExtra -}}
+      {{- if not (kindIs "map" $extra) }}{{ continue }}{{ end -}}
+      {{- if and $extra.xmux (not (kindIs "map" $extra.xmux)) }}{{ continue }}{{ end -}}
+      {{- with $ds := $extra.downloadSettings -}}
+        {{- if not (kindIs "map" $ds) }}{{ continue }}{{ end -}}
+        {{- if or (eq $p.XhttpMode "stream-one") (not (has (default "xhttp" $ds.network) (list "xhttp" "splithttp"))) }}{{ continue }}{{ end -}}
+        {{- if not (has (default "none" $ds.security) (list "none" "tls" "reality")) }}{{ continue }}{{ end -}}
+        {{- if and $ds.tlsSettings (not (kindIs "map" $ds.tlsSettings)) }}{{ continue }}{{ end -}}
+        {{- if and $ds.realitySettings (not (kindIs "map" $ds.realitySettings)) }}{{ continue }}{{ end -}}
+        {{- if eq $ds.security "reality" -}}
+          {{- $reality := default (dict) $ds.realitySettings -}}
+          {{- if empty (coalesce $reality.password $reality.publicKey) }}{{ continue }}{{ end -}}
+        {{- end -}}
+        {{- with $down := coalesce $ds.xhttpSettings $ds.splithttpSettings -}}
+          {{- if not (kindIs "map" $down) }}{{ continue }}{{ end -}}
+          {{- $settings := default $down $down.extra -}}
+          {{- if or (not (kindIs "map" $settings)) (and $settings.xmux (not (kindIs "map" $settings.xmux))) }}{{ continue }}{{ end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $_ := set $p "mihomoXHTTPExtra" $extra -}}
+    {{- end -}}
+  {{- else if eq $type "shadowsocksr" -}}
+    {{- if not (and (has $p.SSRProtocol (list "auth_aes128_md5" "auth_aes128_sha1" "auth_chain_a" "auth_chain_b")) (has (default "plain" $p.Obfs) (list "plain" "http_simple" "http_post" "tls1.2_ticket_auth" "tls1.2_ticket_fastauth"))) -}}
+      {{- continue -}}
+    {{- end -}}
+  {{- else if eq $type "snell" -}}
+    {{- if not (has (int (default 5 $p.Version)) (list 5 6)) }}{{ continue }}{{ end -}}
+  {{- else if and (eq $type "anytls") (eq $p.Security "reality") -}}
+    {{- continue -}}
+  {{- else if eq $type "tuic" -}}
+    {{- /* Mihomo speaks TUIC v5 with UUID/password, without a QUIC obfuscation layer. */ -}}
+    {{- if or (not (has (int $p.Version) (list 0 5))) (not (has (default "none" $p.Obfs) (list "none" "plain"))) }}{{ continue }}{{ end -}}
+  {{- else if not (has $type (list "shadowsocks" "mieru" "hysteria" "hysteria2" "anytls")) -}}
+    {{- continue -}}
   {{- end -}}
-{{- end -}}
 
-{{- $proxyNames := "" -}}
-{{- range $proxy := $supportedProxies -}}
-  {{- if eq $proxyNames "" -}}
-    {{- $proxyNames = printf "%q" $proxy.Name -}}
-  {{- else -}}
-    {{- $proxyNames = printf "%s, %q" $proxyNames $proxy.Name -}}
+  {{- $base := default (printf "%s:%d" $p.Server $p.Port) $p.Name -}}
+  {{- $name := $base -}}
+  {{- if hasKey $usedNames $name -}}
+    {{- $suffix := int (default 2 (get $nextSuffix $base)) -}}
+    {{- range $.Proxies -}}
+      {{- $name = printf "%s (%d)" $base $suffix -}}
+      {{- $suffix = int (add1 $suffix) -}}
+      {{- if not (or (hasKey $usedNames $name) (hasKey $originalNames $name)) }}{{ break }}{{ end -}}
+    {{- end -}}
+    {{- $_ := set $nextSuffix $base $suffix -}}
   {{- end -}}
+  {{- $_ := set $usedNames $name true -}}
+  {{- $supportedProxies = append $supportedProxies (merge (dict "Name" $name) $p) -}}
+  {{- $names = append $names (toJson $name) -}}
 {{- end -}}
+{{- $proxyNames := join ", " $names -}}
 
-# {{ .SiteName }}-{{ .SubscribeName }}
+# {{ printf "%s-%s" .SiteName .SubscribeName | replace "\r" " " | replace "\n" " " }}
 # Traffic: {{ $used }} GiB/{{ $total }} GiB | Expires: {{ $ExpiredAt }}
 # Generated at: {{ now | date "2006-01-02 15:04:05" }}
 
@@ -99,9 +141,11 @@ dns:
   nameserver:
     - https://cloudflare-dns.com/dns-query
     - https://dns.google/dns-query
-  fallback:
+  fallback: &fallback-dns
     - tls://1.1.1.1
     - tls://8.8.8.8
+  nameserver-policy:
+    "geosite:gfw,youtube": *fallback-dns
   proxy-server-nameserver:
     - https://dns.alidns.com/dns-query
     - https://doh.pub/dns-query
@@ -113,451 +157,206 @@ dns:
   fallback-filter:
     geoip: true
     geoip-code: CN
-    geosite:
-      - gfw
-      - youtube
     domain:
       - '+.google.com'
       - '+.facebook.com'
       - '+.twitter.com'
       - '+.telegram.org'
 
-proxies:
-{{- range $proxy := $supportedProxies }}
-  {{- $server := $proxy.Server -}}
-  {{- if and (contains $server ":") (not (hasPrefix "[" $server)) -}}
-    {{- $server = printf "[%s]" $server -}}
+proxies:{{ if not $supportedProxies }} []{{ end }}
+{{- range $p := $supportedProxies }}
+  {{- $type := $p.Type -}}
+  {{- $credential := $.UserInfo.Password -}}
+  {{- $server := $p.Server | trimPrefix "[" | trimSuffix "]" -}}
+  {{- $out := dict "type" $type "server" $server "port" $p.Port "udp" true "tfo" true -}}
+
+  {{- if eq $type "shadowsocks" -}}
+    {{- $cipher := default "aes-128-gcm" $p.Method -}}
+    {{- $password := $credential -}}
+    {{- if and $p.ServerKey (hasPrefix "2022-blake3-" $cipher) -}}
+      {{- $length := ternary 16 32 (hasSuffix "128-gcm" $cipher) -}}
+      {{- $password = printf "%s:%s" (b64enc $p.ServerKey) (b64enc (trunc $length $credential)) -}}
+    {{- end -}}
+    {{- $_ := set $out "type" "ss" -}}
+    {{- $_ := set $out "cipher" $cipher -}}
+    {{- $_ := set $out "password" $password -}}
+    {{- if and $p.Plugin (ne $p.Plugin "none") -}}
+      {{- $opts := deepCopy (default (dict) $p.PluginOptions) -}}
+      {{- if has $p.Plugin (list "v2ray-plugin" "gost-plugin" "shadow-tls" "restls") -}}
+        {{- /* Mihomo uses plugin-opts.fingerprint for a certificate hash. */ -}}
+        {{- if $p.Fingerprint -}}
+          {{- $_ := unset $opts "fingerprint" -}}
+          {{- if has $p.Plugin (list "shadow-tls" "restls") }}{{ $_ := set $out "client-fingerprint" $p.Fingerprint }}{{ end -}}
+        {{- end -}}
+        {{- with $p.CertPinSHA256 -}}
+          {{- $_ := set $opts "fingerprint" . -}}
+          {{- $_ := unset $opts "skip-cert-verify" -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $_ := set $out "plugin" $p.Plugin -}}
+      {{- $_ := set $out "plugin-opts" $opts -}}
+    {{- else if has $p.Obfs (list "http" "tls") -}}
+      {{- $opts := dict "mode" $p.Obfs -}}
+      {{- with $p.ObfsHost }}{{ $_ := set $opts "host" . }}{{ end -}}
+      {{- $_ := set $out "plugin" "obfs" -}}
+      {{- $_ := set $out "plugin-opts" $opts -}}
+    {{- end -}}
+    {{- if $p.UoT -}}
+      {{- $_ := set $out "udp-over-tcp" true -}}
+      {{- with $p.UoTVersion }}{{ $_ := set $out "udp-over-tcp-version" . }}{{ end -}}
+    {{- end -}}
+
+  {{- else if eq $type "shadowsocksr" -}}
+    {{- $_ := set $out "type" "ssr" -}}
+    {{- $_ := set $out "cipher" $p.Method -}}
+    {{- $_ := set $out "password" $p.ServerKey -}}
+    {{- $_ := set $out "protocol" $p.SSRProtocol -}}
+    {{- $_ := set $out "protocol-param" (printf "%d:%s" $.UserInfo.ID $credential) -}}
+    {{- $_ := set $out "obfs" (default "plain" $p.Obfs) -}}
+    {{- with $p.ObfsParam }}{{ $_ := set $out "obfs-param" . }}{{ end -}}
+    {{- $_ := set $out "udp" (ne (default $p.Network $p.Transport) "tcp") -}}
+
+  {{- else if eq $type "mieru" -}}
+    {{- $_ := set $out "username" $credential -}}
+    {{- $_ := set $out "password" $credential -}}
+    {{- $_ := set $out "transport" (upper (coalesce $p.Transport $p.Network "tcp")) -}}
+    {{- $level := upper (default "LOW" $p.Multiplex) | trimPrefix "MULTIPLEXING_" -}}
+    {{- $alias := dict "DEFAULT" "LOW" "MEDIUM" "MIDDLE" "NONE" "OFF" "FALSE" "OFF" "DISABLED" "OFF" -}}
+    {{- $_ := set $out "multiplexing" (printf "MULTIPLEXING_%s" (default $level (get $alias $level))) -}}
+    {{- with $p.TrafficPattern }}{{ $_ := set $out "traffic-pattern" . }}{{ end -}}
+
+  {{- else if eq $type "vmess" -}}
+    {{- $_ := set $out "uuid" $credential -}}
+    {{- $_ := set $out "alterId" 0 -}}
+    {{- $_ := set $out "cipher" "auto" -}}
+  {{- else if eq $type "vless" -}}
+    {{- $_ := set $out "uuid" $credential -}}
+    {{- if and $p.Flow (ne $p.Flow "none") }}{{ $_ := set $out "flow" $p.Flow }}{{ end -}}
+    {{- if and $p.Encryption (ne $p.Encryption "none") -}}
+      {{- $_ := set $out "encryption" (join "." (compact (list $p.Encryption $p.EncryptionMode $p.EncryptionRtt $p.EncryptionClientPadding $p.EncryptionPassword))) -}}
+    {{- end -}}
+  {{- else if or (eq $type "trojan") (eq $type "anytls") -}}
+    {{- $_ := set $out "password" $credential -}}
+  {{- else if has $type (list "hysteria" "hysteria2") -}}
+    {{- $_ := set $out "type" "hysteria2" -}}
+    {{- $_ := set $out "password" $credential -}}
+    {{- if and $p.ObfsPassword (ne $p.Obfs "none") -}}
+      {{- $_ := set $out "obfs" (default "salamander" $p.Obfs) -}}
+      {{- $_ := set $out "obfs-password" $p.ObfsPassword -}}
+    {{- end -}}
+    {{- with $p.HopPorts }}{{ $_ := set $out "ports" . }}{{ end -}}
+    {{- with $p.HopInterval }}{{ $_ := set $out "hop-interval" (toString .) }}{{ end -}}
+    {{- if gt (int $p.UpMbps) 0 }}{{ $_ := set $out "up" (printf "%d Mbps" $p.UpMbps) }}{{ end -}}
+    {{- if gt (int $p.DownMbps) 0 }}{{ $_ := set $out "down" (printf "%d Mbps" $p.DownMbps) }}{{ end -}}
+  {{- else if eq $type "tuic" -}}
+    {{- $_ := set $out "uuid" $credential -}}
+    {{- $_ := set $out "password" $credential -}}
+    {{- $_ := unset $out "tfo" -}}
+    {{- $_ := set $out "fast-open" true -}}
+    {{- if $p.DisableSNI }}{{ $_ := set $out "disable-sni" true }}{{ end -}}
+    {{- if $p.ReduceRtt }}{{ $_ := set $out "reduce-rtt" true }}{{ end -}}
+    {{- with $p.Heartbeat }}{{ $_ := set $out "heartbeat-interval" (mul . 1000) }}{{ end -}}
+    {{- with $p.UDPRelayMode }}{{ $_ := set $out "udp-relay-mode" . }}{{ end -}}
+    {{- with (coalesce $p.CongestionController $p.QUICCongestionControl) }}{{ $_ := set $out "congestion-controller" . }}{{ end -}}
+  {{- else if eq $type "snell" -}}
+    {{- $_ := set $out "psk" $credential -}}
+    {{- $_ := set $out "version" (int (default 5 $p.Version)) -}}
+    {{- $_ := set $out "reuse" true -}}
+    {{- if eq (int $p.Version) 6 -}}
+      {{- $_ := set $out "mode" (default "default" $p.Mode) -}}
+    {{- else if has $p.Obfs (list "http" "tls") -}}
+      {{- $opts := dict "mode" $p.Obfs -}}
+      {{- with $p.ObfsHost }}{{ $_ := set $opts "host" . }}{{ end -}}
+      {{- $_ := set $out "obfs-opts" $opts -}}
+    {{- end -}}
   {{- end -}}
 
-  {{- $password := $.UserInfo.Password -}}
-  {{- if and (eq $proxy.Type "shadowsocks") (ne (default "" $proxy.ServerKey) "") -}}
-    {{- $method := $proxy.Method -}}
-    {{- if or (hasPrefix "2022-blake3-" $method) (eq $method "2022-blake3-aes-128-gcm") (eq $method "2022-blake3-aes-256-gcm") -}}
-      {{- $userKeyLen := ternary 16 32 (hasSuffix "128-gcm" $method) -}}
-      {{- $pwdStr := printf "%s" $password -}}
-      {{- $userKey := ternary $pwdStr (trunc $userKeyLen $pwdStr) (le (len $pwdStr) $userKeyLen) -}}
-      {{- $serverB64 := b64enc $proxy.ServerKey -}}
-      {{- $userB64 := b64enc $userKey -}}
-      {{- $password = printf "%s:%s" $serverB64 $userB64 -}}
+  {{- if has $type (list "vmess" "vless" "trojan") -}}
+    {{- if and (ne $type "trojan") (has $p.Security (list "tls" "reality")) }}{{ $_ := set $out "tls" true }}{{ end -}}
+    {{- if has $p.Transport (list "ws" "websocket" "httpupgrade") -}}
+      {{- $ws := dict "path" (default "/" $p.Path) -}}
+      {{- with $p.Host }}{{ $_ := set $ws "headers" (dict "Host" .) }}{{ end -}}
+      {{- if eq $p.Transport "httpupgrade" }}{{ $_ := set $ws "v2ray-http-upgrade" true }}{{ end -}}
+      {{- $_ := set $out "network" "ws" -}}
+      {{- $_ := set $out "ws-opts" $ws -}}
+    {{- else if eq $p.Transport "http" -}}
+      {{- $opts := dict "method" "GET" "path" (list (default "/" $p.Path)) -}}
+      {{- with $p.Host }}{{ $_ := set $opts "headers" (dict "Host" (list .)) }}{{ end -}}
+      {{- $_ := set $out "network" "http" -}}
+      {{- $_ := set $out "http-opts" $opts -}}
+    {{- else if eq $p.Transport "h2" -}}
+      {{- $opts := dict "path" (default "/" $p.Path) -}}
+      {{- with $p.Host }}{{ $_ := set $opts "host" (list .) }}{{ end -}}
+      {{- $_ := set $out "network" "h2" -}}
+      {{- $_ := set $out "h2-opts" $opts -}}
+    {{- else if eq $p.Transport "grpc" -}}
+      {{- $_ := set $out "network" "grpc" -}}
+      {{- with $p.ServiceName }}{{ $_ := set $out "grpc-opts" (dict "grpc-service-name" .) }}{{ end -}}
+    {{- else if has $p.Transport (list "xhttp" "splithttp") -}}
+      {{- $opts := dict "path" (default "/" $p.Path) -}}
+      {{- with $p.Host }}{{ $_ := set $opts "host" . }}{{ end -}}
+      {{- with $p.XhttpMode }}{{ $_ := set $opts "mode" . }}{{ end -}}
+      {{- with $extra := $p.mihomoXHTTPExtra -}}
+        {{- range $k := list "headers" "noGRPCHeader" "xPaddingBytes" "xPaddingObfsMode" "xPaddingKey" "xPaddingHeader" "xPaddingPlacement" "xPaddingMethod" "uplinkHTTPMethod" "sessionIDPlacement" "sessionIDKey" "sessionIDTable" "sessionIDLength" "seqPlacement" "seqKey" "uplinkDataPlacement" "uplinkDataKey" "uplinkChunkSize" "scMaxEachPostBytes" "scMinPostsIntervalMs" -}}
+          {{- if hasKey $extra $k }}{{ $_ := set $opts (kebabcase (replace "sessionID" "session" $k)) (get $extra $k) }}{{ end -}}
+        {{- end -}}
+        {{- with $extra.xmux }}{{ $_ := set $opts "reuse-settings" (dict) }}{{ template "mihomo-xmux" (list (get $opts "reuse-settings") .) }}{{ end -}}
+        {{- with $extra.downloadSettings -}}
+          {{- $ds := dict -}}
+          {{- with .address }}{{ $_ := set $ds "server" (trimAll "[]" .) }}{{ end -}}
+          {{- with .port }}{{ $_ := set $ds "port" . }}{{ end -}}
+          {{- with .security -}}
+            {{- $_ := set $ds "tls" (has . (list "tls" "reality")) -}}
+            {{- if and (eq $p.Security "reality") (ne . "reality") }}{{ $_ := set $ds "reality-opts" (dict) }}{{ end -}}
+          {{- end -}}
+          {{- with .tlsSettings -}}
+            {{- with .serverName }}{{ $_ := set $ds "servername" . }}{{ end -}}
+            {{- with .alpn }}{{ $_ := set $ds "alpn" . }}{{ end -}}
+            {{- with .fingerprint }}{{ $_ := set $ds "client-fingerprint" . }}{{ end -}}
+            {{- if hasKey . "allowInsecure" }}{{ $_ := set $ds "skip-cert-verify" .allowInsecure }}{{ end -}}
+          {{- end -}}
+          {{- with .realitySettings -}}
+            {{- with .serverName }}{{ $_ := set $ds "servername" . }}{{ end -}}
+            {{- with .fingerprint }}{{ $_ := set $ds "client-fingerprint" . }}{{ end -}}
+            {{- $reality := dict "public-key" (coalesce .password .publicKey) -}}
+            {{- if hasKey . "shortId" }}{{ $_ := set $reality "short-id" .shortId }}{{ end -}}
+            {{- $_ := set $ds "reality-opts" $reality -}}
+          {{- end -}}
+          {{- with $down := coalesce .xhttpSettings .splithttpSettings -}}
+            {{- range $k := list "path" "host" }}{{ if hasKey $down $k }}{{ $_ := set $ds $k (get $down $k) }}{{ end }}{{ end -}}
+            {{- $settings := default $down $down.extra -}}
+            {{- if hasKey $settings "headers" }}{{ $_ := set $ds "headers" $settings.headers }}{{ end -}}
+            {{- with $settings.xmux }}{{ $_ := set $ds "reuse-settings" (dict) }}{{ template "mihomo-xmux" (list (get $ds "reuse-settings") .) }}{{ end -}}
+          {{- end -}}
+          {{- $_ := set $opts "download-settings" $ds -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $_ := set $out "network" "xhttp" -}}
+      {{- $_ := set $out "xhttp-opts" $opts -}}
+    {{- end -}}
+    {{- if and (eq $p.Security "reality") $p.RealityPublicKey -}}
+      {{- $reality := dict "public-key" $p.RealityPublicKey -}}
+      {{- with $p.RealityShortId }}{{ $_ := set $reality "short-id" . }}{{ end -}}
+      {{- $_ := set $out "reality-opts" $reality -}}
     {{- end -}}
   {{- end -}}
 
-  {{- $SkipVerify := $proxy.AllowInsecure -}}
-
-{{- if eq $proxy.Type "shadowsocks" }}
-- name: {{ $proxy.Name | quote }}
-  type: ss
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  cipher: {{ default "aes-128-gcm" $proxy.Method }}
-  password: {{ $password }}
-  udp: true
-  tfo: true
-  {{- $obfsMode := default "" $proxy.Obfs -}}
-  {{- if and (ne $obfsMode "") (ne $obfsMode "none") }}
-  plugin: obfs
-  plugin-opts:
-    mode: {{ $obfsMode }}
-    {{- if ne (default "" $proxy.ObfsHost) "" }}
-    host: {{ $proxy.ObfsHost }}
-    {{- end }}
-  {{- end }}
-{{- else if eq $proxy.Type "vmess" }}
-- name: {{ $proxy.Name | quote }}
-  type: vmess
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  uuid: {{ $password }}
-  alterId: 0
-  cipher: auto
-  udp: true
-  tfo: true
-  {{- if or (eq $proxy.Transport "websocket") (eq $proxy.Transport "ws") }}
-  network: ws
-  ws-opts:
-    path: {{ default "/" $proxy.Path }}
-    {{- if ne (default "" $proxy.Host) "" }}
-    headers:
-      Host: {{ $proxy.Host }}
-    {{- end }}
-  {{- else if eq $proxy.Transport "http" }}
-  network: http
-  http-opts:
-    method: GET
-    path: [{{ default "/" $proxy.Path | quote }}]
-    {{- if ne (default "" $proxy.Host) "" }}
-    headers:
-      Host: [{{ $proxy.Host | quote }}]
-    {{- end }}
-  {{- else if eq $proxy.Transport "grpc" }}
-  network: grpc
-  grpc-opts:
-    grpc-service-name: {{ default "grpc" $proxy.ServiceName }}
-  {{- end }}
-  {{- if or (eq $proxy.Security "tls") (eq $proxy.Security "reality") }}
-  tls: true
-  {{- end }}
-  {{- if ne (default "" $proxy.SNI) "" }}
-  servername: {{ $proxy.SNI }}
-  {{- end }}
-  {{- if $SkipVerify }}
-  skip-cert-verify: true
-  {{- end }}
-  {{- if ne (default "" $proxy.CertPinSHA256) "" }}
-  fingerprint: {{ $proxy.CertPinSHA256 }}
-  {{- end }}
-  {{- if ne (default "" $proxy.Fingerprint) "" }}
-  client-fingerprint: {{ $proxy.Fingerprint }}
-  {{- end }}
-  {{- if $proxy.EchEnable }}
-  ech-opts:
-    enable: true
-    {{- if ne (default "" $proxy.EchServerName) "" }}
-    query-server-name: {{ $proxy.EchServerName }}
-    {{- end }}
-  {{- end }}
-{{- else if eq $proxy.Type "vless" }}
-  {{- $encryptionStr := "" -}}
-  {{- $encryption := default "none" $proxy.Encryption -}}
-  {{- if eq $encryption "none" -}}
-    {{- $encryptionStr = "none" -}}
-  {{- else -}}
-    {{- $encParts := list -}}
-    {{- $encParts = append $encParts $encryption -}}
-    {{- if ne (default "" $proxy.Encryption_Mode) "" -}}
-      {{- $encParts = append $encParts $proxy.Encryption_Mode -}}
+  {{- if has $type (list "vmess" "vless" "trojan" "anytls" "tuic" "hysteria" "hysteria2") -}}
+    {{- with $p.SNI }}{{ $_ := set $out (ternary "servername" "sni" (has $type (list "vmess" "vless"))) . }}{{ end -}}
+    {{- with $p.ALPN }}{{ $_ := set $out "alpn" . }}{{ end -}}
+    {{- if and $p.AllowInsecure (empty $p.CertPinSHA256) }}{{ $_ := set $out "skip-cert-verify" true }}{{ end -}}
+    {{- with $p.CertPinSHA256 }}{{ $_ := set $out "fingerprint" . }}{{ end -}}
+    {{- if and $p.Fingerprint (has $type (list "vmess" "vless" "trojan" "anytls")) }}{{ $_ := set $out "client-fingerprint" $p.Fingerprint }}{{ end -}}
+    {{- if $p.EchEnable -}}
+      {{- $ech := dict "enable" true -}}
+      {{- with $p.EchServerName }}{{ $_ := set $ech "query-server-name" . }}{{ end -}}
+      {{- $_ := set $out "ech-opts" $ech -}}
     {{- end -}}
-    {{- if ne (default "" $proxy.EncryptionRtt) "" -}}
-      {{- $encParts = append $encParts $proxy.EncryptionRtt -}}
-    {{- end -}}
-    {{- if ne (default "" $proxy.EncryptionClientPadding) "" -}}
-      {{- $encParts = append $encParts $proxy.EncryptionClientPadding -}}
-    {{- end -}}
-    {{- if ne (default "" $proxy.EncryptionPassword) "" -}}
-      {{- $encParts = append $encParts $proxy.EncryptionPassword -}}
-    {{- end -}}
-    {{- $encryptionStr = join "." $encParts -}}
   {{- end }}
-- name: {{ $proxy.Name | quote }}
-  type: vless
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  uuid: {{ $password }}
-  udp: true
-  tfo: true
-  encryption: {{ $encryptionStr }}
-  {{- if ne (default "" $proxy.Flow) "" }}
-  flow: {{ $proxy.Flow }}
+- name: {{ $p.Name | toJson }}
+  {{- range $key, $value := $out }}
+  {{ $key }}: {{ $value | mustToJson }}
   {{- end }}
-  {{- if or (eq $proxy.Transport "ws") (eq $proxy.Transport "websocket") }}
-  network: ws
-  ws-opts:
-    path: {{ default "/" $proxy.Path }}
-    {{- if ne (default "" $proxy.Host) "" }}
-    headers:
-      Host: {{ $proxy.Host }}
-    {{- end }}
-  {{- else if eq $proxy.Transport "http" }}
-  network: http
-  http-opts:
-    method: GET
-    path: [{{ default "/" $proxy.Path | quote }}]
-    {{- if ne (default "" $proxy.Host) "" }}
-    headers:
-      Host: [{{ $proxy.Host | quote }}]
-    {{- end }}
-  {{- else if eq $proxy.Transport "httpupgrade" }}
-  network: httpupgrade
-  httpupgrade-opts:
-    path: {{ default "/" $proxy.Path }}
-    {{- if ne (default "" $proxy.Host) "" }}
-    headers:
-      Host: {{ $proxy.Host }}
-    {{- end }}
-  {{- else if eq $proxy.Transport "xhttp" }}
-  network: xhttp
-  xhttp-opts:
-    path: {{ default "/" $proxy.Path }}
-    {{- if ne (default "" $proxy.Host) "" }}
-    host: {{ $proxy.Host }}
-    {{- end }}
-    {{- if ne (default "" $proxy.XhttpMode) "" }}
-    mode: {{ $proxy.XhttpMode }}
-    {{- end }}
-    {{- if ne (default "" $proxy.XhttpExtra) "" }}
-    {{- $extra := fromJson $proxy.XhttpExtra }}
-    {{- if $extra.downloadSettings }}
-    {{- $ds := $extra.downloadSettings }}
-    download-settings:
-      server: {{ $ds.address | quote }}
-      port: {{ $ds.port }}
-      network: {{ default "xhttp" $ds.network }}
-      tls: true
-      {{- if $ds.tlsSettings }}
-      servername: {{ $ds.tlsSettings.serverName | quote }}
-      alpn: {{ $ds.tlsSettings.alpn | toJson }}
-      client-fingerprint: {{ default "chrome" $ds.tlsSettings.fingerprint }}
-      {{- end }}
-      {{- if $ds.realitySettings }}
-      servername: {{ default "" $ds.realitySettings.serverName | quote }}
-      client-fingerprint: {{ default "chrome" $ds.realitySettings.fingerprint }}
-      reality-opts:
-        public-key: {{ $ds.realitySettings.publicKey | quote }}
-        short-id: {{ default "" $ds.realitySettings.shortId | quote }}
-      {{- end }}
-      {{- if $ds.xhttpSettings }}
-      xhttp-opts:
-        host: {{ $ds.xhttpSettings.host | quote }}
-        path: {{ $ds.xhttpSettings.path | quote }}
-        mode: {{ default "auto" $ds.xhttpSettings.mode }}
-      {{- end }}
-    {{- end }}
-    {{- end }}
-  {{- else if eq $proxy.Transport "grpc" }}
-  network: grpc
-  grpc-opts:
-    grpc-service-name: {{ default "grpc" $proxy.ServiceName }}
-  {{- end }}
-  {{- if or (eq $proxy.Security "tls") (eq $proxy.Security "reality") }}
-  tls: true
-  {{- end }}
-  {{- if ne (default "" $proxy.SNI) "" }}
-  servername: {{ $proxy.SNI }}
-  {{- end }}
-  {{- if $proxy.AllowInsecure }}
-  skip-cert-verify: true
-  {{- end }}
-  {{- if ne (default "" $proxy.CertPinSHA256) "" }}
-  fingerprint: {{ $proxy.CertPinSHA256 }}
-  {{- end }}
-  {{- if ne (default "" $proxy.Fingerprint) "" }}
-  client-fingerprint: {{ $proxy.Fingerprint }}
-  {{- end }}
-  {{- if and (eq $proxy.Security "reality") (ne (default "" $proxy.RealityPublicKey) "") }}
-  reality-opts:
-    public-key: {{ $proxy.RealityPublicKey }}
-    {{- if ne (default "" $proxy.RealityShortId) "" }}
-    short-id: {{ $proxy.RealityShortId }}
-    {{- end }}
-  {{- end }}
-  {{- if $proxy.EchEnable }}
-  ech-opts:
-    enable: true
-    {{- if ne (default "" $proxy.EchServerName) "" }}
-    query-server-name: {{ $proxy.EchServerName }}
-    {{- end }}
-  {{- end }}
-{{- else if eq $proxy.Type "trojan" }}
-- name: {{ $proxy.Name | quote }}
-  type: trojan
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  password: {{ $password }}
-  udp: true
-  tfo: true
-  {{- if or (eq $proxy.Security "tls") (eq $proxy.Security "reality") }}
-  tls: true
-  {{- end }}
-  {{- if ne (default "" $proxy.SNI) "" }}
-  sni: {{ $proxy.SNI }}
-  {{- end }}
-  {{- if $SkipVerify }}
-  skip-cert-verify: true
-  {{- end }}
-  {{- if ne (default "" $proxy.CertPinSHA256) "" }}
-  fingerprint: {{ $proxy.CertPinSHA256 }}
-  {{- end }}
-  {{- if ne (default "" $proxy.Fingerprint) "" }}
-  client-fingerprint: {{ $proxy.Fingerprint }}
-  {{- end }}
-  {{- if and (eq $proxy.Security "reality") (ne (default "" $proxy.RealityPublicKey) "") }}
-  reality-opts:
-    public-key: {{ $proxy.RealityPublicKey }}
-    {{- if ne (default "" $proxy.RealityShortId) "" }}
-    short-id: {{ $proxy.RealityShortId }}
-    {{- end }}
-  {{- end }}
-  {{- if or (eq $proxy.Transport "ws") (eq $proxy.Transport "websocket") }}
-  network: ws
-  ws-opts:
-    path: {{ default "/" $proxy.Path }}
-    {{- if ne (default "" $proxy.Host) "" }}
-    headers:
-      Host: {{ $proxy.Host }}
-    {{- end }}
-  {{- else if eq $proxy.Transport "http" }}
-  network: http
-  http-opts:
-    method: GET
-    path: [{{ default "/" $proxy.Path | quote }}]
-    {{- if ne (default "" $proxy.Host) "" }}
-    headers:
-      Host: [{{ $proxy.Host | quote }}]
-    {{- end }}
-  {{- else if eq $proxy.Transport "grpc" }}
-  network: grpc
-  grpc-opts:
-    grpc-service-name: {{ default "grpc" $proxy.ServiceName }}
-  {{- end }}
-  {{- if $proxy.EchEnable }}
-  ech-opts:
-    enable: true
-    {{- if ne (default "" $proxy.EchServerName) "" }}
-    query-server-name: {{ $proxy.EchServerName }}
-    {{- end }}
-  {{- end }}
-{{- else if or (eq $proxy.Type "hysteria2") (eq $proxy.Type "hysteria") }}
-- name: {{ $proxy.Name | quote }}
-  type: hysteria2
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  password: {{ $password }}
-  udp: true
-  tfo: true
-  {{- if ne (default "" $proxy.SNI) "" }}
-  sni: {{ $proxy.SNI }}
-  {{- end }}
-  {{- if $proxy.AllowInsecure }}
-  skip-cert-verify: true
-  {{- end }}
-  {{- if ne (default "" $proxy.CertPinSHA256) "" }}
-  fingerprint: {{ $proxy.CertPinSHA256 }}
-  {{- end }}
-  {{- if ne (default "" $proxy.ObfsPassword) "" }}
-  obfs: salamander
-  obfs-password: {{ $proxy.ObfsPassword }}
-  {{- end }}
-  {{- if ne (default "" $proxy.HopPorts) "" }}
-  ports: {{ $proxy.HopPorts }}
-  {{- end }}
-  {{- if ne (default 0 $proxy.HopInterval) 0 }}
-  hop-interval: {{ $proxy.HopInterval }}
-  {{- end }}
-  {{- if ne (default "" (printf "%v" $proxy.UpMbps)) "" }}
-  up: "{{ $proxy.UpMbps }} Mbps"
-  {{- end }}
-  {{- if ne (default "" (printf "%v" $proxy.DownMbps)) "" }}
-  down: "{{ $proxy.DownMbps }} Mbps"
-  {{- end }}
-  {{- if $proxy.EchEnable }}
-  ech-opts:
-    enable: true
-    {{- if ne (default "" $proxy.EchServerName) "" }}
-    query-server-name: {{ $proxy.EchServerName }}
-    {{- end }}
-  {{- end }}
-{{- else if eq $proxy.Type "tuic" }}
-- name: {{ $proxy.Name | quote }}
-  type: tuic
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  uuid: {{ default "" $proxy.ServerKey }}
-  password: {{ $password }}
-  udp: true
-  tfo: true
-  {{- if ne (default "" $proxy.SNI) "" }}
-  sni: {{ $proxy.SNI }}
-  {{- end }}
-  {{- if $proxy.AllowInsecure }}
-  skip-cert-verify: true
-  {{- end }}
-  {{- if ne (default "" $proxy.CertPinSHA256) "" }}
-  fingerprint: {{ $proxy.CertPinSHA256 }}
-  {{- end }}
-  {{- if $proxy.DisableSNI }}
-  disable-sni: true
-  {{- end }}
-  {{- if $proxy.ReduceRtt }}
-  reduce-rtt: true
-  {{- end }}
-  {{- if ne (default "" $proxy.UDPRelayMode) "" }}
-  udp-relay-mode: {{ $proxy.UDPRelayMode }}
-  {{- end }}
-  {{- if ne (default "" $proxy.CongestionController) "" }}
-  congestion-controller: {{ $proxy.CongestionController }}
-  {{- end }}
-  {{- if $proxy.EchEnable }}
-  ech-opts:
-    enable: true
-    {{- if ne (default "" $proxy.EchServerName) "" }}
-    query-server-name: {{ $proxy.EchServerName }}
-    {{- end }}
-  {{- end }}
-{{- else if eq $proxy.Type "wireguard" }}
-- name: {{ $proxy.Name | quote }}
-  type: wireguard
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  private-key: {{ default "" $proxy.ServerKey }}
-  public-key: {{ default "" $proxy.RealityPublicKey }}
-  udp: true
-  tfo: true
-  {{- if ne (default "" $proxy.Path) "" }}
-  preshared-key: {{ $proxy.Path }}
-  {{- end }}
-  {{- if ne (default "" $proxy.RealityServerAddr) "" }}
-  ip: {{ $proxy.RealityServerAddr }}
-  {{- end }}
-  {{- if ne (default 0 $proxy.RealityServerPort) 0 }}
-  ipv6: {{ $proxy.RealityServerPort }}
-  {{- end }}
-{{- else if eq $proxy.Type "anytls" }}
-- name: {{ $proxy.Name | quote }}
-  type: anytls
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  password: {{ $password }}
-  udp: true
-  tfo: true
-  {{- if ne (default "" $proxy.SNI) "" }}
-  sni: {{ $proxy.SNI }}
-  {{- end }}
-  {{- if $proxy.AllowInsecure }}
-  skip-cert-verify: true
-  {{- end }}
-  {{- if ne (default "" $proxy.CertPinSHA256) "" }}
-  fingerprint: {{ $proxy.CertPinSHA256 }}
-  {{- end }}
-  {{- if ne (default "" $proxy.Fingerprint) "" }}
-  client-fingerprint: {{ $proxy.Fingerprint }}
-  {{- end }}
-  {{- if $proxy.EchEnable }}
-  ech-opts:
-    enable: true
-    {{- if ne (default "" $proxy.EchServerName) "" }}
-    query-server-name: {{ $proxy.EchServerName }}
-    {{- end }}
-  {{- end }}
-{{- else if eq $proxy.Type "snell" }}
-- name: {{ $proxy.Name | quote }}
-  type: snell
-  server: {{ $proxy.Server | trimPrefix "[" | trimSuffix "]" | quote }}
-  port: {{ $proxy.Port }}
-  psk: {{ $password | quote }}
-  version: {{ int $proxy.Version }}
-  reuse: true
-  udp: true
-  tfo: true
-  {{- if eq (int $proxy.Version) 6 }}
-  mode: {{ default "default" $proxy.Mode | quote }}
-  {{- else }}
-  {{- $obfsMode := default "" $proxy.Obfs -}}
-  {{- if and (ne $obfsMode "") (ne $obfsMode "none") }}
-  obfs-opts:
-    mode: {{ $obfsMode }}
-    {{- if ne (default "" $proxy.ObfsHost) "" }}
-    host: {{ $proxy.ObfsHost }}
-    {{- end }}
-  {{- end }}
-  {{- end }}
-{{- else }}
-- name: {{ $proxy.Name | quote }}
-  type: {{ $proxy.Type }}
-  server: {{ $server }}
-  port: {{ $proxy.Port }}
-  udp: true
-  tfo: true
-{{- end }}
 {{- end }}
 
 proxy-groups:
@@ -573,7 +372,7 @@ proxy-groups:
   - { name: 🇨🇳 China, type: select, proxies: [🎯 Direct, 🚀 Proxy, {{ $proxyNames }}] }
   - { name: 🎯 Direct, type: select, proxies: [DIRECT], hidden: true }
   - { name: 🐠 Final, type: select, proxies: [🚀 Proxy, 🎯 Direct, {{ $proxyNames }}] }
-  - { name: 🌏 Auto, type: url-test, proxies: [{{ $proxyNames }}] }
+  - { name: 🌏 Auto, type: url-test, proxies: [{{ default "REJECT" $proxyNames }}] }
 
 rules:
   - RULE-SET, Apple, 🍎 Apple
@@ -724,3 +523,10 @@ rule-providers:
 url-rewrite:
   - ^https?:\/\/(www.)?g\.cn https://www.google.com 302
   - ^https?:\/\/(www.)?google\.cn https://www.google.com 302
+{{- define "mihomo-xmux" -}}
+  {{- $dst := index . 0 -}}
+  {{- $src := index . 1 -}}
+  {{- range $k := list "maxConcurrency" "maxConnections" "cMaxReuseTimes" "hMaxRequestTimes" "hMaxReusableSecs" "hKeepAlivePeriod" -}}
+    {{- if hasKey $src $k }}{{ $_ := set $dst (kebabcase $k) (get $src $k) }}{{ end -}}
+  {{- end -}}
+{{- end }}
