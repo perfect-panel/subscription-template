@@ -303,6 +303,9 @@ proxies:
       client-fingerprint: {{ default "chrome" $ds.realitySettings.fingerprint }}
       reality-opts:
         public-key: {{ $ds.realitySettings.publicKey | quote }}
+        {{- if eq $p.Encryption "mlkem768x25519plus" }}
+        support-x25519mlkem768: true
+        {{- end }}
         short-id: {{ default "" $ds.realitySettings.shortId | quote }}
       {{- end }}
       {{- if $ds.xhttpSettings }}
@@ -336,6 +339,9 @@ proxies:
   {{- if and (eq $proxy.Security "reality") (ne (default "" $proxy.RealityPublicKey) "") }}
   reality-opts:
     public-key: {{ $proxy.RealityPublicKey }}
+    {{- if eq $proxy.Encryption "mlkem768x25519plus" }}
+    support-x25519mlkem768: true
+    {{- end }}
     {{- if ne (default "" $proxy.RealityShortId) "" }}
     short-id: {{ $proxy.RealityShortId }}
     {{- end }}
@@ -373,6 +379,9 @@ proxies:
   {{- if and (eq $proxy.Security "reality") (ne (default "" $proxy.RealityPublicKey) "") }}
   reality-opts:
     public-key: {{ $proxy.RealityPublicKey }}
+    {{- if eq $proxy.Encryption "mlkem768x25519plus" }}
+    support-x25519mlkem768: true
+    {{- end }}
     {{- if ne (default "" $proxy.RealityShortId) "" }}
     short-id: {{ $proxy.RealityShortId }}
     {{- end }}
