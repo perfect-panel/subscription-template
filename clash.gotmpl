@@ -319,6 +319,7 @@ proxies:{{ if not $supportedProxies }} []{{ end }}
             {{- with .serverName }}{{ $_ := set $ds "servername" . }}{{ end -}}
             {{- with .fingerprint }}{{ $_ := set $ds "client-fingerprint" . }}{{ end -}}
             {{- $reality := dict "public-key" (coalesce .password .publicKey) -}}
+            {{- if eq $p.Encryption "mlkem768x25519plus" }}{{ $_ := set $reality "support-x25519mlkem768" true }}{{ end -}}
             {{- if hasKey . "shortId" }}{{ $_ := set $reality "short-id" .shortId }}{{ end -}}
             {{- $_ := set $ds "reality-opts" $reality -}}
           {{- end -}}
@@ -336,6 +337,7 @@ proxies:{{ if not $supportedProxies }} []{{ end }}
     {{- end -}}
     {{- if and (eq $p.Security "reality") $p.RealityPublicKey -}}
       {{- $reality := dict "public-key" $p.RealityPublicKey -}}
+      {{- if eq $p.Encryption "mlkem768x25519plus" }}{{ $_ := set $reality "support-x25519mlkem768" true }}{{ end -}}
       {{- with $p.RealityShortId }}{{ $_ := set $reality "short-id" . }}{{ end -}}
       {{- $_ := set $out "reality-opts" $reality -}}
     {{- end -}}
